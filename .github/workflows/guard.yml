@@ -1,0 +1,14 @@
+name: guard
+on: [push, pull_request]
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install cryptography PyYAML pytest ruff
+      - run: pytest -q
+      - name: Sample receipt chain verifies
+        run: python receipt.py verify examples/sample.jsonl --pubkey examples/demo_verify_key.b64
+      - run: ruff check .

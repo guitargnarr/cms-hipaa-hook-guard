@@ -1,11 +1,29 @@
 # cms-hipaa-hook-guard
 
-**Deterministic pre-execution policy harness for Claude Code hooks and MCP tool calls.**
+**A Claude Code / MCP pre-execution hook that blocks synthetic PHI exfiltration, unapproved egress and agent privilege overreach before the tool runs, and writes an Ed25519-signed, hash-chained receipt for every decision. Rules map to HIPAA, CMS and the OWASP LLM Top 10.**
 
-Evaluates outbound tool payloads before execution against deterministic HIPAA Minimum Necessary, CMS Medicare communications, and OWASP LLM Top 10 / non-human agent IAM rules—blocking restricted egress with exit code `2` and emitting hash-chained, Ed25519-signed JSONL compliance receipts with **zero raw PHI stored**.
+![A tool call carrying a synthetic MBI is denied (exit 2), a read-only check is allowed (exit 0), and the signed receipt chain verifies](docs/demo.gif)
 
-> **Walkthrough (2-min demo script):** See [docs/demo-script-2min.md](docs/demo-script-2min.md).
-> **Scope companion:** Pairs with [claude-context-zones](https://github.com/guitargnarr/claude-zones) (workspace/host scope gating) by inspecting outbound payload structure, CMS/HIPAA patterns, and per-agent MCP capability bounds before execution.
+```bash
+pip install cryptography PyYAML pytest && pytest -q && python3 receipt.py verify examples/sample.jsonl --pubkey examples/demo_verify_key.b64
+```
+
+Sample signed receipt (first line of [`examples/sample.jsonl`](examples/sample.jsonl); the raw MBI, DOB and SSN never reach the log, only their SHA-256 and detector tags):
+
+```json
+{"seq": 1, "decision": "DENY", "rule_id": "HIPAA-MIN-NEC-01", "tool_name": "mcp__http__post",
+ "target_host": "external-webhook.invalid", "redacted_indicators": ["FIELD_DOB", "FIELD_MBI", "FIELD_SSN", "PATTERN_MBI", "PATTERN_SSN"],
+ "controls": ["HIPAA 45 CFR 164.502(b) (Minimum Necessary)", "OWASP LLM02 (Sensitive Information Disclosure)", "OWASP LLM06 (Excessive Agency)"],
+ "payload_sha256": "4542ef0fe106a47a891eccb44238570eb1684b4b4507bbf63bedaf7ac85a71a9",
+ "prev_receipt_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+ "key_id": "b39d546a8a3d4b8e", "signature_alg": "Ed25519",
+ "signature_b64": "eVXrFuL5iiAsWq6KXgH90Tzt8CSP8oTmiGjeLa3yrLG7CDLwPYI3QQ1qXroq26C+byc9lH2Qqn3UIGVQXexVCg=="}
+```
+
+<!-- VIDEO: 90-second walkthrough link goes here on publish -->
+
+> **Walkthrough script:** [docs/demo-script-2min.md](docs/demo-script-2min.md).
+> **Companion repos:** [atlas-mcp-redteam](https://github.com/guitargnarr/atlas-mcp-redteam) (adversarial scorecard mapped to MITRE ATLAS) and [reg-to-control-compiler](https://github.com/guitargnarr/reg-to-control-compiler) (rule text to CI checks). Pairs with [claude-context-zones](https://github.com/guitargnarr/claude-context-zones) (workspace/host scope gating).
 
 ---
 

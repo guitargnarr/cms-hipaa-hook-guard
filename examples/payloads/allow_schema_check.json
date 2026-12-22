@@ -1,0 +1,1 @@
+{"hook_event_name":"PreToolUse","agent_id":"compliance-reader","agent_scope":"read","tool_name":"mcp__compliance__schema_check","tool_input":{"schema":"cms_mcmg_v1","target":"./fixtures/synthetic_cms_mcmg_rules.md"}}
