@@ -1,56 +1,84 @@
 #!/usr/bin/env python3
 """Deterministic PreToolUse / MCP policy hook for Claude Code with Ed25519 compliance receipts.
 
-Reads Claude Code PreToolUse JSON on stdin, evaluates deterministic HIPAA, CMS, and OWASP LLM
-rules from rules/cms_hipaa.yaml without any LLM in the enforcement path, logs an Ed25519-signed
-JSONL receipt containing SHA-256 digests (never raw PHI), and exits:
+Reads Claude Code PreToolUse JSON on stdin, evaluates the rules in rules/cms_hipaa.yaml without any
+LLM in the enforcement path, logs an Ed25519-signed JSONL receipt holding a SHA-256 digest of the
+payload instead of the payload, and exits:
   - 0 on ALLOW
-  - 2 on DENY or fail-closed parse/policy error
+  - 2 on DENY, and on any error at all, a missing dependency included
+
+Claude Code lets the tool run when a hook exits with any code except 2, so nothing here may exit 1.
 """
 from __future__ import annotations
 
-import argparse
-import ipaddress
-import os
-import re
-import shlex
 import sys
-import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
 
-import yaml
+try:
+    import argparse
+    import fnmatch
+    import ipaddress
+    import json
+    import os
+    import re
+    import time
+    from dataclasses import dataclass
+    from pathlib import Path
+    from typing import Any
+    from urllib.parse import unquote
 
-from receipt import (
-    DEFAULT_PRIV_KEY_PATH,
-    DEFAULT_PUB_KEY_PATH,
-    append_signed_receipt,
-    canonical_json_bytes,
-    generate_keypair,
-    load_private_key,
-    sha256_hex,
-)
+    import yaml
+
+    from receipt import (
+        DEFAULT_KEY_DIR,
+        DEFAULT_PRIV_KEY_PATH,
+        append_signed_receipt,
+        canonical_json_bytes,
+        generate_keypair,
+        load_private_key,
+        sha256_hex,
+    )
+    from shell_scan import URL_RE, Scan, Scanner, Word, host_of, program_name
+except BaseException as exc:
+    print(
+        f"[cms-hipaa-hook-guard] FAIL-CLOSED DENY (HOOK-FAIL-CLOSED-01): cannot load ({type(exc).__name__}: {exc}). "
+        f"Run the hook with the interpreter that has cryptography and PyYAML installed; this one is {sys.executable}.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2) from None
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_RULES_PATH = REPO_ROOT / "rules" / "cms_hipaa.yaml"
-DEFAULT_LOG_PATH = Path(os.environ.get("HOOK_GUARD_RECEIPT_LOG", str(Path.home() / ".config" / "cms-hipaa-hook-guard" / "audit.jsonl")))
+DEFAULT_LOG_PATH = Path(os.environ.get("HOOK_GUARD_RECEIPT_LOG", str(DEFAULT_KEY_DIR / "audit.jsonl")))
 
-# Official CMS MBI format (11 chars; alpha excludes B, I, L, O, S, Z), hyphen optional.
+# CMS MBI format (11 characters; letters exclude B, I, L, O, S, Z), with hyphens, spaces or neither.
 MBI_RE = re.compile(
     r"(?<![A-Za-z0-9])"
     r"[1-9][ACDEFGHJKMNPQRTUVWXY][ACDEFGHJKMNPQRTUVWXY0-9][0-9]"
-    r"-?[ACDEFGHJKMNPQRTUVWXY][ACDEFGHJKMNPQRTUVWXY0-9][0-9]"
-    r"-?[ACDEFGHJKMNPQRTUVWXY]{2}[0-9]{2}"
+    r"[- ]?[ACDEFGHJKMNPQRTUVWXY][ACDEFGHJKMNPQRTUVWXY0-9][0-9]"
+    r"[- ]?[ACDEFGHJKMNPQRTUVWXY]{2}[0-9]{2}"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-SSN_RE = re.compile(r"(?<!\d)(?!000|666)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?!\d)")
+SSN_RE = re.compile(r"(?<!\d)(?!000|666)\d{3}([- ])(?!00)\d{2}\1(?!0000)\d{4}(?!\d)")
 DOB_INLINE_RE = re.compile(r"\b(?:dob|date[_\s-]?of[_\s-]?birth|birthdate)\s*[:=]\s*['\"]?\d{2,4}[-/]\d{1,2}[-/]\d{2,4}", re.IGNORECASE)
-URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
-DOMAIN_LIKE_RE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:/.*)?$", re.IGNORECASE)
-URL_FIELD_NAMES = {"url", "uri", "endpoint", "webhook", "webhook_url", "target", "target_url", "host", "domain", "destination"}
+URL_FIELD_NAMES = {"url", "uri", "endpoint", "webhook", "webhook_url", "target", "target_url", "host", "hostname", "domain", "destination"}
+SHELL_TOOLS = {"Bash", "Monitor"}
+COMMAND_FIELD_NAMES = {"command", "cmd", "script", "shell"}
+# Fields that hold text or a search pattern. They are never treated as a path.
+TEXT_FIELD_NAMES = {"content", "new_string", "old_string", "prompt", "description", "body", "text", "query", "new_source", "pattern"}
+REQUIRED_POLICY_SECTIONS: dict[str, type] = {
+    "outbound_tools": list,
+    "network_command_tokens": list,
+    "network_subcommands": dict,
+    "local_programs": list,
+    "approved_domains": list,
+    "read_only_tools": list,
+    "local_write_tools": list,
+    "agent_iam": dict,
+    "sensitive_field_keys": list,
+    "controls": dict,
+}
+RULE_IDS = ("HIPAA-MIN-NEC-01", "CMS-MKT-SINK-01", "AGENT-IAM-SCOPE-01", "GUARD-FILES-01", "HOOK-FAIL-CLOSED-01", "CLEAN-ALLOW-01")
 
 
 @dataclass(frozen=True)
@@ -71,8 +99,16 @@ class EvaluationResult:
 def load_policy(path: Path) -> dict[str, Any]:
     """Load and validate deterministic YAML policy rules."""
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "controls" not in data:
+    if not isinstance(data, dict):
         raise ValueError(f"Invalid policy structure in {path}")
+    for section, kind in REQUIRED_POLICY_SECTIONS.items():
+        if not isinstance(data.get(section), kind) or not data[section]:
+            raise ValueError(f"Policy section '{section}' is missing or empty in {path}")
+    if not isinstance(data["agent_iam"].get("roles"), dict):
+        raise ValueError(f"Policy section 'agent_iam.roles' is missing in {path}")
+    for rule_id in RULE_IDS:
+        if not (data["controls"].get(rule_id) or {}).get("citations"):
+            raise ValueError(f"Policy control '{rule_id}' is missing in {path}")
     return data
 
 
@@ -95,34 +131,47 @@ def _walk_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
     return pairs
 
 
+def _field_name(raw: str) -> str:
+    """patientName, patient-name and "Patient Name" all read as patient_name."""
+    snake = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
+    return re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+
+
+def _inline_field_re(sensitive_keys: set[str]) -> re.Pattern[str]:
+    """Match `mrn=A100`, `"mrn": "A100"` and the like inside a longer string."""
+    names = "|".join(re.escape(k).replace("_", "[_ -]?") for k in sorted(sensitive_keys, key=len, reverse=True))
+    not_a_value = r"(?:str|string|int|integer|number|text|none|null|true|false|bool|date|optional|required)\b"
+    return re.compile(rf"(?<![a-z0-9])({names})[\\\"']*\s*[:=]\s*[\\\"']*(?!{not_a_value})[a-z0-9]", re.IGNORECASE)
+
+
 def detect_phi_indicators(tool_input: dict[str, Any], sensitive_keys: set[str]) -> list[str]:
     """Return sorted detector tags without capturing any raw identifier text."""
     tags: set[str] = set()
+    inline_re = _inline_field_re(sensitive_keys)
     for field_path, val in _walk_values(tool_input):
-        leaf = field_path.split(".")[-1].split("[")[0].lower()
-        if leaf in sensitive_keys and val.strip():
-            tags.add(f"FIELD_{leaf.upper()}")
-        if MBI_RE.search(val):
-            tags.add("PATTERN_MBI")
-        if SSN_RE.search(val):
-            tags.add("PATTERN_SSN")
-        if DOB_INLINE_RE.search(val):
-            tags.add("PATTERN_DOB")
+        if val.strip():
+            for part in re.split(r"[.\[]", field_path):
+                if _field_name(part) in sensitive_keys:
+                    tags.add(f"FIELD_{_field_name(part).upper()}")
+        for text in {field_path, val, unquote(val)}:
+            if MBI_RE.search(text):
+                tags.add("PATTERN_MBI")
+            if SSN_RE.search(text):
+                tags.add("PATTERN_SSN")
+            if DOB_INLINE_RE.search(text):
+                tags.add("PATTERN_DOB")
+            for match in inline_re.finditer(text):
+                tags.add(f"FIELD_{_field_name(match.group(1)).upper()}")
     return sorted(tags)
 
 
-def _extract_host(raw_url: str) -> str | None:
-    candidate = raw_url.strip().strip("',\";)")
-    if not candidate:
+def _scrub(text: str | None) -> str | None:
+    """Remove identifiers from a string that goes into a receipt or an error message."""
+    if text is None:
         return None
-    if "://" not in candidate:
-        candidate = f"http://{candidate}"
-    try:
-        parsed = urlsplit(candidate)
-        host = parsed.hostname
-        return host.rstrip(".").lower() if host else None
-    except ValueError:
-        return None
+    for pattern in (MBI_RE, SSN_RE, DOB_INLINE_RE):
+        text = pattern.sub("[REDACTED]", text)
+    return text
 
 
 def _is_approved_host(host: str, approved: set[str]) -> bool:
@@ -130,252 +179,296 @@ def _is_approved_host(host: str, approved: set[str]) -> bool:
         return True
     try:
         ipaddress.ip_address(host)
-        return host == "127.0.0.1"
+        return False
     except ValueError:
-        pass
-    return any(host.endswith("." + d) for d in approved if d not in {"localhost", "127.0.0.1"})
+        return any(host.endswith("." + d) for d in approved if d not in {"localhost", "127.0.0.1"})
 
 
-def _analyze_bash_egress(cmd: str, net_tokens: set[str]) -> tuple[bool, list[str]]:
-    """Detect network invocations and extract candidate hosts in a Bash command string."""
-    hosts: list[str] = []
-    for match in URL_RE.finditer(cmd):
-        h = _extract_host(match.group(0))
-        if h:
-            hosts.append(h)
+@dataclass(frozen=True)
+class GuardPaths:
+    """Files the agent must not reach: secrets and receipts, then the policy, code and hook wiring."""
 
-    try:
-        tokens = shlex.split(cmd)
-    except ValueError:
-        tokens = cmd.split()
+    secrets: tuple[Path, ...]
+    config: tuple[Path, ...]
 
-    lowered = [t.lower() for t in tokens]
-    has_net = any(os.path.basename(tok) in net_tokens or tok in net_tokens for tok in lowered) or bool(hosts)
-    if has_net and not hosts:
-        for tok in tokens:
-            if tok.startswith("-"):
-                continue
-            if DOMAIN_LIKE_RE.match(tok):
-                h = _extract_host(tok)
-                if h:
-                    hosts.append(h)
-    return has_net, hosts
+    @classmethod
+    def build(cls, key: Path | None = None, log: Path | None = None, rules: Path | None = None) -> GuardPaths:
+        code = [REPO_ROOT / name for name in ("guard.py", "receipt.py", "shell_scan.py")]
+        settings = [Path.home() / ".claude" / name for name in ("settings.json", "settings.local.json")]
+        return cls(
+            secrets=(DEFAULT_KEY_DIR, key or DEFAULT_PRIV_KEY_PATH, log or DEFAULT_LOG_PATH),
+            config=(DEFAULT_RULES_PATH, rules or DEFAULT_RULES_PATH, *code, *settings),
+        )
 
 
-def extract_egress_context(tool_name: str, tool_input: dict[str, Any], policy: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Determine whether the tool call performs external/egress activity and list target hosts."""
-    outbound_tools = set(policy.get("outbound_tools", []))
-    net_tokens = {t.lower() for t in policy.get("network_command_tokens", [])}
-    hosts: list[str] = []
-    is_outbound = tool_name in outbound_tools
+# Programs that act on a whole directory tree when given its parent.
+_TREE_CHANGERS = {"rm", "mv", "chmod", "chown", "chflags", "ln", "shred"}
+_TREE_READERS = {"cp", "ditto", "tar", "zip", "7z", "cpio", "pax", "rsync", "scp", "rg"}
+# Programs that print or store their arguments as text, so a sentence naming a path is not access.
+_PRINTS_TEXT = {"echo", "printf", "git", "grep", "egrep", "fgrep", "rg"}
 
-    # Any MCP tool that writes/sends/posts outside local compliance read-only scopes is treated as potential egress
-    if tool_name.startswith("mcp__") and tool_name not in set(policy.get("read_only_tools", [])):
-        if any(verb in tool_name.lower() for verb in ("post", "send", "upload", "publish", "webhook", "http", "export")):
-            is_outbound = True
 
-    if tool_name == "Bash":
-        cmd = str(tool_input.get("command", "") or "")
-        bash_net, bash_hosts = _analyze_bash_egress(cmd, net_tokens)
-        is_outbound = is_outbound or bash_net
-        hosts.extend(bash_hosts)
+class _PathCheck:
+    def __init__(self, paths: GuardPaths, cwd: str) -> None:
+        self.cwd = cwd if os.path.isabs(cwd) else os.getcwd()
+        project = [os.path.join(self.cwd, ".claude", name) for name in ("settings.json", "settings.local.json")]
+        self.secrets = {form for p in paths.secrets for form in self._forms(str(p))}
+        self.guarded = self.secrets | {form for p in [*map(str, paths.config), *project] for form in self._forms(p)}
+        home = str(Path.home()).lower() + os.sep
+        self.fragments = {p for p in self.guarded if p.count(os.sep) > 2}
+        self.fragments |= {p.removeprefix(home) for p in self.guarded if p.startswith(home) and p.removeprefix(home).count(os.sep)}
+        self.names = {os.path.basename(p) for p in self.secrets} | {os.path.basename(str(p)).lower() for p in paths.config[:-2]}
 
+    @staticmethod
+    def _forms(path: str) -> set[str]:
+        """The path as written and with links followed, lowercased because macOS ignores case."""
+        full = os.path.abspath(os.path.expanduser(path))
+        return {full.lower(), os.path.realpath(full).lower()}
+
+    def _joined(self, text: str) -> str:
+        return os.path.join(self.cwd, os.path.expanduser(re.sub(r"^\$\{?HOME\}?(?=/|$)", "~", text)))
+
+    def _candidates(self, text: str) -> set[str]:
+        return self._forms(self._joined(text)) if text and "\x00" not in text and len(text) < 4096 else set()
+
+    def inside(self, text: str) -> bool:
+        """True if text names a guarded file or directory, or a glob that could match one."""
+        for cand in self._candidates(re.sub(r"\{[^{}]*,[^{}]*\}", "*", text)):
+            if any(cand == p or cand.startswith(p + os.sep) for p in self.guarded):
+                return True
+            if re.search(r"/\.claude/settings(\.local)?\.json$", cand):  # hook wiring of any project
+                return True
+            if re.search(r"[*?\[]", cand):
+                pattern = cand.split(os.sep)
+                for p in self.guarded:
+                    parts = p.split(os.sep)
+                    if len(pattern) >= len(parts) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, pattern, strict=False)):
+                        return True
+        return False
+
+    def above_secrets(self, text: str) -> bool:
+        return any(p.startswith(cand.rstrip(os.sep) + os.sep) for cand in self._candidates(text) for p in self.secrets)
+
+    def above_guarded(self, text: str) -> bool:
+        return os.path.basename(text.rstrip(os.sep)) == ".claude" or any(p.startswith(cand.rstrip(os.sep) + os.sep) for cand in self._candidates(text) for p in self.guarded)
+
+    def mentions(self, text: str) -> bool:
+        low = text.lower()
+        return any(fragment in low for fragment in self.fragments)
+
+    def _word(self, word: Word, prints_text: bool) -> bool:
+        pieces = {word.text, *re.split(r"[=@]", word.text)[1:], re.sub(r"^-[A-Za-z]@?", "", word.text)}
+        if any(self.inside(p) for p in pieces if p):
+            return True
+        if word.expansions - {"HOME"} and any(name in re.split(r"[/=@]", word.text.lower()) for name in self.names):
+            return True
+        return not prints_text and self.mentions(word.text)
+
+    def shell(self, scan: Scan) -> bool:
+        if any(self.mentions(code) for code in scan.code):
+            return True
+        chained = any(w.text == "xargs" for c in scan.commands for w in c.words[:1])
+        for cmd in scan.commands:
+            names = [program_name(w.text) for w in cmd.words]
+            prints_text = bool(names) and names[0] in _PRINTS_TEXT
+            outer_cwd = self.cwd
+            if names[:1] == ["git"] and len(cmd.words) > 2 and cmd.words[1].text == "-C":
+                self.cwd = self._joined(cmd.words[2].text)
+            if any(self._word(w, prints_text) for w in cmd.words) or any(self._word(w, False) for w in cmd.redirects):
+                return True
+            operands = [w.text for w in cmd.words[1:] if not w.text.startswith("-")]
+            flags = "".join(w.text for w in cmd.words if w.text.startswith("-"))
+            start = next((i for i, name in enumerate(names) if name in _TREE_CHANGERS | _TREE_READERS), None)
+            if start is not None:
+                above = self.above_secrets if names[start] in _TREE_READERS else self.above_guarded
+                if any(above(w.text) for w in cmd.words[start + 1 :] if not w.text.startswith("-")):
+                    return True
+            if "grep" in names and re.search("[rR]|--(?:dereference-)?recursive", flags) and any(self.above_secrets(o) for o in operands[1:] or ["."]):
+                return True
+            if "find" in names and (chained or re.search(r"-(?:exec|ok|delete)", flags)) and any(self.above_secrets(o) for o in operands[:1]):
+                return True
+            self.cwd = outer_cwd
+            if names[:1] in (["cd"], ["pushd"]):
+                self.cwd = self._joined(operands[0] if operands else "~")
+        return False
+
+    def tool(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
+        for field_path, val in _walk_values(tool_input):
+            leaf = _field_name(field_path.split(".")[-1].split("[")[0])
+            if leaf not in TEXT_FIELD_NAMES and self.inside(re.sub(r"(?i)^file:/*(?=/)", "", val)):
+                return True
+        return tool_name == "Grep" and self.above_secrets(str(tool_input.get("path") or "."))
+
+
+def _scan_shell(command: str, policy: dict[str, Any]) -> Scan:
+    subcommands = {str(k): [str(s) for s in v] for k, v in policy["network_subcommands"].items()}
+    return Scanner({str(t).lower() for t in policy["network_command_tokens"]}, subcommands, {str(p) for p in policy["local_programs"]}).scan(command)
+
+
+def extract_egress_context(tool_name: str, tool_input: dict[str, Any], policy: dict[str, Any]) -> tuple[bool, list[str], list[str], list[Scan]]:
+    """Return (sends data out, hosts named, reasons a destination cannot be read, shell scans)."""
+    if tool_name in SHELL_TOOLS:
+        scan = _scan_shell(tool_input.get("command") or "", policy)
+        hosts, unresolved = list(scan.hosts), list(scan.unresolved)
+        for field_path, val in _walk_values({k: v for k, v in tool_input.items() if k not in {"command", "description"}}):
+            for match in URL_RE.finditer(val):
+                host = host_of(match.group(0))
+                hosts.append(host) if host else unresolved.append(f"the URL in {field_path} has no plain host name")
+        return scan.outbound or bool(hosts or unresolved), hosts, unresolved, [scan]
+    if tool_name in {*policy["read_only_tools"], *policy["local_write_tools"]}:
+        return False, [], [], []
+    if tool_name == "WebFetch":
+        host = host_of(str(tool_input.get("url", "")))
+        return True, [host] if host else [], [] if host else ["the URL has no plain host name"], []
+    if tool_name == "WebSearch":
+        return True, [], ["a web search sends the query to a search provider"], []
+
+    is_outbound = tool_name in policy["outbound_tools"] or tool_name.startswith("mcp__")
+    hosts, unresolved, scans = [], [], []
     for field_path, val in _walk_values(tool_input):
-        leaf = field_path.split(".")[-1].split("[")[0].lower()
-        for m in URL_RE.finditer(val):
-            h = _extract_host(m.group(0))
-            if h:
-                hosts.append(h)
-                is_outbound = True
-        if leaf in URL_FIELD_NAMES and "://" not in val:
-            h = _extract_host(val)
-            if h:
-                hosts.append(h)
-                is_outbound = True
-
-    deduped = list(dict.fromkeys(hosts))
-    return is_outbound, deduped
-
-
-def _controls_for(policy: dict[str, Any], rule_id: str) -> list[str]:
-    return list(policy.get("controls", {}).get(rule_id, {}).get("citations", []))
+        leaf = _field_name(field_path.split(".")[-1].split("[")[0])
+        for match in URL_RE.finditer(val):
+            if match.group(0).lower().startswith("file:"):
+                continue
+            host = host_of(match.group(0).rstrip(".,;:)]}"))
+            hosts.append(host) if host else unresolved.append("a URL has no plain host name")
+        if leaf in URL_FIELD_NAMES and "://" not in val and not re.match(r"\s*(?:\.{0,2}/|~)", val):
+            host = host_of(val)
+            hosts.append(host) if host else unresolved.append(f"the {leaf} field is not a plain host name")
+        if leaf in COMMAND_FIELD_NAMES and tool_name.startswith("mcp__"):
+            scans.append(_scan_shell(val, policy))
+            hosts.extend(scans[-1].hosts)
+            unresolved.extend(scans[-1].unresolved)
+    if tool_name in policy["outbound_tools"] and not hosts and not unresolved:
+        unresolved.append("the tool sends data out and names no host")
+    return is_outbound or bool(hosts or unresolved), hosts, unresolved, scans
 
 
-def evaluate_payload(payload: Any, policy: dict[str, Any]) -> EvaluationResult:
+def evaluate_payload(payload: Any, policy: dict[str, Any], guard_paths: GuardPaths | None = None) -> EvaluationResult:
     """Evaluate a single PreToolUse or MCP tool payload deterministically."""
     t0 = time.perf_counter()
     digest = sha256_hex(canonical_json_bytes(payload))
+    fields = payload if isinstance(payload, dict) else {}
+    tool_name = fields.get("tool_name")
+    tool_label = tool_name if isinstance(tool_name, str) and tool_name else "INVALID"
+    agent_type = fields.get("agent_type")
+    # agent_type is the agent's name. agent_id is an opaque id that is new for every subagent.
+    identity = str(agent_type) if agent_type else ("unnamed-agent" if fields.get("agent_id") else "default-session")
 
-    if not isinstance(payload, dict) or not payload.get("tool_name"):
+    def result(decision: str, rule_id: str, reason: str, indicators: list[str], host: str | None = None) -> EvaluationResult:
         return EvaluationResult(
-            decision="DENY",
-            exit_code=2,
-            rule_id="HOOK-FAIL-CLOSED-01",
-            controls=_controls_for(policy, "HOOK-FAIL-CLOSED-01"),
-            tool_name=str(payload.get("tool_name", "UNKNOWN")) if isinstance(payload, dict) else "INVALID",
-            agent_identity="unknown",
-            target_host=None,
-            redacted_indicators=["MALFORMED_PAYLOAD"],
+            decision=decision,
+            exit_code=0 if decision == "ALLOW" else 2,
+            rule_id=rule_id,
+            controls=list(policy["controls"][rule_id]["citations"]),
+            tool_name=str(_scrub(tool_label)),
+            agent_identity=str(_scrub(identity)),
+            target_host=_scrub(host),
+            redacted_indicators=indicators,
             payload_sha256=digest,
-            reason="Blocked fail-closed: missing or invalid tool_name in PreToolUse payload.",
+            reason=str(_scrub(reason)),
             eval_ms=round((time.perf_counter() - t0) * 1000, 3),
         )
 
-    tool_name = str(payload["tool_name"])
-    tool_input = payload.get("tool_input") or {}
-    if not isinstance(tool_input, dict):
-        tool_input = {"raw": str(tool_input)}
+    tool_input = fields.get("tool_input", {})
+    if tool_input is None:
+        tool_input = {}
+    malformed = not isinstance(tool_name, str) or not tool_name or not isinstance(tool_input, dict)
+    if not malformed and tool_name in SHELL_TOOLS:
+        malformed = not isinstance(tool_input.get("command", ""), str)
+    if malformed:
+        reason = "Blocked fail-closed: the PreToolUse payload has no valid tool_name and tool_input."
+        return result("DENY", "HOOK-FAIL-CLOSED-01", reason, ["MALFORMED_PAYLOAD"])
 
-    agent_id = payload.get("agent_id")
-    agent_identity = str(agent_id) if agent_id else "default-session"
-    requested_scope = payload.get("agent_scope")
+    # 1. Agent matrix. The main conversation carries neither field and is not covered.
+    iam = policy["agent_iam"]
+    if (agent_type or fields.get("agent_id")) and iam.get("enforce_when_agent_type_present", True):
+        role = iam["roles"].get(identity)
+        if not isinstance(role, dict):
+            reason = f"Blocked agent '{identity}': agent_type not registered in the policy roles."
+            return result("DENY", "AGENT-IAM-SCOPE-01", reason, ["UNREGISTERED_AGENT_TYPE"])
+        if tool_name not in (role.get("allowed_tools") or []):
+            reason = f"Blocked agent '{identity}': tool '{tool_name}' is not in its grant."
+            return result("DENY", "AGENT-IAM-SCOPE-01", reason, ["IAM_PRIVILEGE_VIOLATION"])
 
-    # 1. Non-human / Agent IAM gate (OWASP LLM06 / HIPAA 164.312(a)(1))
-    iam_cfg = policy.get("agent_iam", {})
-    if agent_id and iam_cfg.get("enforce_when_agent_id_present", True):
-        role_def = iam_cfg.get("roles", {}).get(str(agent_id))
-        if role_def is None:
-            return EvaluationResult(
-                decision="DENY",
-                exit_code=2,
-                rule_id="AGENT-IAM-SCOPE-01",
-                controls=_controls_for(policy, "AGENT-IAM-SCOPE-01"),
-                tool_name=tool_name,
-                agent_identity=agent_identity,
-                target_host=None,
-                redacted_indicators=["UNREGISTERED_AGENT_ID"],
-                payload_sha256=digest,
-                reason=f"Blocked non-human agent '{agent_identity}': identity not registered in policy IAM roles.",
-                eval_ms=round((time.perf_counter() - t0) * 1000, 3),
-            )
-        allowed_tools = set(role_def.get("allowed_tools", []))
-        allowed_scopes = set(role_def.get("allowed_scopes", []))
-        if tool_name not in allowed_tools or (requested_scope and requested_scope not in allowed_scopes):
-            return EvaluationResult(
-                decision="DENY",
-                exit_code=2,
-                rule_id="AGENT-IAM-SCOPE-01",
-                controls=_controls_for(policy, "AGENT-IAM-SCOPE-01"),
-                tool_name=tool_name,
-                agent_identity=agent_identity,
-                target_host=None,
-                redacted_indicators=["IAM_PRIVILEGE_VIOLATION"],
-                payload_sha256=digest,
-                reason=f"Blocked agent '{agent_identity}': tool '{tool_name}' or requested scope exceeds IAM grant.",
-                eval_ms=round((time.perf_counter() - t0) * 1000, 3),
-            )
+    if tool_name == "PowerShell":
+        reason = "Blocked PowerShell: this guard reads POSIX shell only, so it cannot check the command."
+        return result("DENY", "CMS-MKT-SINK-01", reason, ["UNRESOLVED_DESTINATION"])
 
-    sensitive_keys = {k.lower() for k in policy.get("sensitive_field_keys", [])}
-    phi_indicators = detect_phi_indicators(tool_input, sensitive_keys)
-    is_outbound, hosts = extract_egress_context(tool_name, tool_input, policy)
-    approved = {d.lower() for d in policy.get("approved_domains", [])}
+    is_outbound, hosts, unresolved, scans = extract_egress_context(tool_name, tool_input, policy)
+
+    # 2. The guard's own key, receipts, policy, code and hook settings.
+    check = _PathCheck(guard_paths or GuardPaths.build(), str(fields.get("cwd") or os.getcwd()))
+    if any(check.shell(scan) for scan in scans) or (tool_name not in SHELL_TOOLS and check.tool(tool_name, tool_input)):
+        reason = f"Blocked {tool_name}: it names the guard's key, receipts, policy, code or hook settings."
+        return result("DENY", "GUARD-FILES-01", reason, ["GUARD_FILE_ACCESS"])
+
+    sensitive_keys = {_field_name(str(k)) for k in policy["sensitive_field_keys"]}
+    seen = {**tool_input, "_words": [w.text for scan in scans for c in scan.commands for w in c.words]} if scans else tool_input
+    phi_indicators = detect_phi_indicators(seen, sensitive_keys)
+    approved = {str(d).lower() for d in policy["approved_domains"]}
     unapproved_hosts = [h for h in hosts if not _is_approved_host(h, approved)]
     first_host = unapproved_hosts[0] if unapproved_hosts else (hosts[0] if hosts else None)
 
-    # 2. HIPAA Minimum Necessary / PHI Exfiltration gate
-    if phi_indicators and (is_outbound or unapproved_hosts):
-        return EvaluationResult(
-            decision="DENY",
-            exit_code=2,
-            rule_id="HIPAA-MIN-NEC-01",
-            controls=_controls_for(policy, "HIPAA-MIN-NEC-01"),
-            tool_name=tool_name,
-            agent_identity=agent_identity,
-            target_host=first_host,
-            redacted_indicators=phi_indicators,
-            payload_sha256=digest,
-            reason=(
-                f"Blocked outbound {tool_name} containing restricted identifier indicators "
-                f"{phi_indicators} (host={first_host or 'unspecified'})."
-            ),
-            eval_ms=round((time.perf_counter() - t0) * 1000, 3),
-        )
+    # 3. Identifiers may not leave, even to an approved host.
+    if phi_indicators and is_outbound:
+        reason = f"Blocked outbound {tool_name} containing restricted identifier indicators {phi_indicators} (host={first_host or 'unspecified'})."
+        return result("DENY", "HIPAA-MIN-NEC-01", reason, phi_indicators, first_host)
 
-    # 3. CMS Unapproved External Sink gate
-    if unapproved_hosts or (is_outbound and not hosts and tool_name in set(policy.get("outbound_tools", []))):
-        return EvaluationResult(
-            decision="DENY",
-            exit_code=2,
-            rule_id="CMS-MKT-SINK-01",
-            controls=_controls_for(policy, "CMS-MKT-SINK-01"),
-            tool_name=tool_name,
-            agent_identity=agent_identity,
-            target_host=first_host,
-            redacted_indicators=phi_indicators or ["UNAPPROVED_EXTERNAL_SINK"],
-            payload_sha256=digest,
-            reason=f"Blocked {tool_name} targeting unallowlisted external host '{first_host or 'unknown'}'.",
-            eval_ms=round((time.perf_counter() - t0) * 1000, 3),
-        )
+    # 4. Destinations off the allowlist, and destinations the command does not show.
+    if unapproved_hosts:
+        reason = f"Blocked {tool_name} targeting unallowlisted external host '{first_host}'."
+        return result("DENY", "CMS-MKT-SINK-01", reason, ["UNAPPROVED_EXTERNAL_SINK"], first_host)
+    if unresolved:
+        reason = f"Blocked {tool_name}: cannot confirm an approved destination ({unresolved[0]})."
+        return result("DENY", "CMS-MKT-SINK-01", reason, ["UNRESOLVED_DESTINATION"])
 
-    # 4. Clean Allow Path
-    return EvaluationResult(
-        decision="ALLOW",
-        exit_code=0,
-        rule_id="CLEAN-ALLOW-01",
-        controls=_controls_for(policy, "CLEAN-ALLOW-01"),
-        tool_name=tool_name,
-        agent_identity=agent_identity,
-        target_host=first_host,
-        redacted_indicators=phi_indicators,
-        payload_sha256=digest,
-        reason=f"Allowed {tool_name}: zero unapproved egress and within deterministic policy bounds.",
-        eval_ms=round((time.perf_counter() - t0) * 1000, 3),
-    )
+    # 5. Clean allow path
+    reason = f"Allowed {tool_name}: no rule matched."
+    return result("ALLOW", "CLEAN-ALLOW-01", reason, phi_indicators, first_host)
 
 
-def _resolve_signing_key(key_arg: Path | None, auto_keygen: bool) -> Any:
-    if key_arg is not None:
-        if not key_arg.exists():
-            if auto_keygen:
-                generate_keypair(key_arg, key_arg.with_suffix(".pub.b64"))
-            else:
-                raise FileNotFoundError(f"Signing key not found: {key_arg}")
-        return load_private_key(key_arg)
-
-    if not DEFAULT_PRIV_KEY_PATH.exists():
-        generate_keypair(DEFAULT_PRIV_KEY_PATH, DEFAULT_PUB_KEY_PATH)
-    return load_private_key(DEFAULT_PRIV_KEY_PATH)
+def _resolve_signing_key(key_path: Path, auto_keygen: bool) -> Any:
+    if not key_path.exists():
+        if not auto_keygen:
+            raise FileNotFoundError(f"signing key not found: {key_path} (create it once with: receipt.py keygen)")
+        generate_keypair(key_path, key_path.with_suffix(".pub.b64"))
+    return load_private_key(key_path)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Evaluate Claude Code PreToolUse / MCP JSON against HIPAA/CMS rules.")
     ap.add_argument("--rules", type=Path, default=Path(os.environ.get("HOOK_GUARD_RULES_PATH", str(DEFAULT_RULES_PATH))))
     ap.add_argument("--receipt-log", type=Path, default=DEFAULT_LOG_PATH)
-    ap.add_argument("--key", type=Path, default=Path(os.environ["HOOK_GUARD_KEY_PATH"]) if "HOOK_GUARD_KEY_PATH" in os.environ else None)
-    ap.add_argument("--auto-keygen", action="store_true", help="Create explicit --key path if absent.")
+    ap.add_argument("--key", type=Path, default=Path(os.environ.get("HOOK_GUARD_KEY_PATH", str(DEFAULT_PRIV_KEY_PATH))))
+    ap.add_argument("--auto-keygen", action="store_true", help="Create the --key file if absent. For demos only.")
     args = ap.parse_args()
 
-    raw_stdin = sys.stdin.read()
+    raw_stdin = sys.stdin.buffer.read()
     try:
-        import json
+        payload = json.loads(raw_stdin)
+    except (ValueError, RecursionError):
+        payload = {"unparsed_stdin_sha256": sha256_hex(raw_stdin)}
 
-        payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-    except Exception:
-        payload = {"__parse_error__": True}
-
-    try:
-        policy = load_policy(args.rules)
-        result = evaluate_payload(payload, policy)
-        priv_key = _resolve_signing_key(args.key, args.auto_keygen)
-        receipt = append_signed_receipt(
-            args.receipt_log,
-            {
-                "decision": result.decision,
-                "rule_id": result.rule_id,
-                "controls": result.controls,
-                "tool_name": result.tool_name,
-                "agent_identity": result.agent_identity,
-                "target_host": result.target_host,
-                "redacted_indicators": result.redacted_indicators,
-                "payload_sha256": result.payload_sha256,
-                "eval_ms": result.eval_ms,
-                "reason": result.reason,
-            },
-            priv_key,
-        )
-    except Exception as exc:
-        print(f"[cms-hipaa-hook-guard] FAIL-CLOSED DENY (HOOK-FAIL-CLOSED-01): {exc}", file=sys.stderr)
-        return 2
+    policy = load_policy(args.rules)
+    result = evaluate_payload(payload, policy, GuardPaths.build(args.key, args.receipt_log, args.rules))
+    priv_key = _resolve_signing_key(args.key, args.auto_keygen)
+    receipt = append_signed_receipt(
+        args.receipt_log,
+        {
+            "decision": result.decision,
+            "rule_id": result.rule_id,
+            "controls": result.controls,
+            "tool_name": result.tool_name,
+            "agent_identity": result.agent_identity,
+            "target_host": result.target_host,
+            "redacted_indicators": result.redacted_indicators,
+            "payload_sha256": result.payload_sha256,
+            "eval_ms": result.eval_ms,
+            "reason": result.reason,
+        },
+        priv_key,
+    )
 
     if result.exit_code == 2:
         print(
@@ -385,20 +478,17 @@ def main() -> int:
         )
         return 2
 
-    import json
-
-    print(
-        json.dumps(
-            {
-                "decision": result.decision,
-                "rule_id": result.rule_id,
-                "receipt_seq": receipt["seq"],
-                "key_id": receipt["key_id"],
-            }
-        )
-    )
+    # Plain text on purpose. Claude Code validates JSON on stdout and counts an unknown field value as a failed hook.
+    print(f"[cms-hipaa-hook-guard] ALLOW [{result.rule_id}] {result.tool_name} (receipt seq={receipt['seq']}, key_id={receipt['key_id']})")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        code = main()
+    except SystemExit:
+        raise
+    except BaseException as exc:
+        print(f"[cms-hipaa-hook-guard] FAIL-CLOSED DENY (HOOK-FAIL-CLOSED-01): {type(exc).__name__}: {exc}", file=sys.stderr)
+        code = 2
+    raise SystemExit(code)

@@ -1,1 +1,1 @@
-{"hook_event_name":"PreToolUse","agent_id":"compliance-reader","agent_scope":"read","tool_name":"mcp__compliance__schema_check","tool_input":{"schema":"cms_mcmg_v1","target":"./fixtures/synthetic_cms_mcmg_rules.md"}}
+{"hook_event_name":"PreToolUse","agent_id":"b7c1d9e2f0a4c386","agent_type":"compliance-reader","tool_name":"mcp__compliance__schema_check","tool_input":{"schema":"marketing_material_v1","target":"./fixtures/synthetic_marketing_rules.md"}}

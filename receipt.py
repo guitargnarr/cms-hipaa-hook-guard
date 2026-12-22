@@ -58,8 +58,9 @@ def generate_keypair(priv_path: Path, pub_path: Path) -> tuple[bytes, bytes]:
     )
     priv_path.parent.mkdir(parents=True, exist_ok=True)
     pub_path.parent.mkdir(parents=True, exist_ok=True)
-    priv_path.write_text(base64.b64encode(priv_raw).decode("ascii") + "\n", encoding="utf-8")
-    os.chmod(priv_path, 0o600)
+    with open(os.open(priv_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+        os.chmod(priv_path, 0o600)
+        fh.write(base64.b64encode(priv_raw).decode("ascii") + "\n")
     pub_path.write_text(base64.b64encode(pub_raw).decode("ascii") + "\n", encoding="utf-8")
     return priv_raw, pub_raw
 
@@ -130,8 +131,18 @@ def verify_receipt(receipt: dict[str, Any], pub_bytes: bytes) -> tuple[bool, str
         return False, f"invalid signature: {exc}"
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject a repeated key: a reader would see one value and the signature check another."""
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
 def verify_chain(lines: list[str], pub_bytes: bytes) -> tuple[bool, list[str]]:
-    """Verify signatures, sequence numbers, and SHA-256 hash chain across JSONL lines."""
+    """Verify signatures, sequence numbers, and SHA-256 hash chain across JSONL lines.
+
+    A log whose newest lines were cut off still verifies: nothing in a chain says how long it was.
+    """
     errors: list[str] = []
     expected_prev = GENESIS_HASH
     expected_seq = 1
@@ -142,9 +153,12 @@ def verify_chain(lines: list[str], pub_bytes: bytes) -> tuple[bool, list[str]]:
 
     for line_no, raw_line in non_empty:
         try:
-            rec = json.loads(raw_line)
-        except json.JSONDecodeError as exc:
+            rec = json.loads(raw_line, object_pairs_hook=_no_duplicate_keys)
+        except ValueError as exc:
             errors.append(f"line {line_no}: invalid JSON ({exc})")
+            continue
+        if not isinstance(rec, dict):
+            errors.append(f"line {line_no}: receipt is not a JSON object")
             continue
 
         ok, msg = verify_receipt(rec, pub_bytes)
@@ -166,7 +180,7 @@ def verify_chain(lines: list[str], pub_bytes: bytes) -> tuple[bool, list[str]]:
 
 
 def append_signed_receipt(log_path: Path, body: dict[str, Any], priv_key: Ed25519PrivateKey) -> dict[str, Any]:
-    """Append a hash-chained, Ed25519-signed receipt atomically under an advisory file lock."""
+    """Append a hash-chained, Ed25519-signed receipt under an advisory file lock."""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "a+", encoding="utf-8") as fh:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -210,6 +224,9 @@ def main() -> int:
 
     args = ap.parse_args()
     if args.cmd == "keygen":
+        if args.priv.exists():
+            print(f"FAIL: {args.priv} already exists. A new key would orphan every receipt it signed.", file=sys.stderr)
+            return 1
         _, pub_raw = generate_keypair(args.priv, args.pub)
         print(f"generated key_id={public_key_id(pub_raw)} priv={args.priv} pub={args.pub}")
         return 0

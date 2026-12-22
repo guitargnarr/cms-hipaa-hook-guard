@@ -2,6 +2,8 @@
 # Zero probabilistic models or LLM judges run inside the enforcement path.
 version: "0.1"
 
+# Tools that send data out by design. Denied unless the call names only approved hosts.
+# WebSearch names no host, so it is always denied: the query itself goes to a search provider.
 outbound_tools:
   - WebFetch
   - WebSearch
@@ -11,24 +13,80 @@ outbound_tools:
   - mcp__slack__post_message
   - mcp__email__send
 
-# Bash commands matching these network / exfiltration utilities trigger egress + URL inspection.
+# Programs that open network connections. The command must show a destination, and that
+# destination must be approved. A variable or a config file as the destination is denied.
 network_command_tokens:
   - curl
   - wget
   - http
   - https
+  - xh
   - nc
   - ncat
+  - netcat
+  - telnet
+  - ftp
+  - tftp
+  - socat
+  - ztcp
+  - openssl  # only `openssl s_client`
+  - ssh
   - scp
   - sftp
-  - rsync
-  - invoke-webrequest
-  - requests.post
-  - httpx.post
-  - urllib.request
+  - rsync  # only when one side is remote
+  - dig
+  - nslookup
+  - host
+  - ping
+  - ping6
+  - traceroute
+  - whois
+  - mail
+  - mailx
+  - mutt
+  - sendmail
+  - gh
+  - aws
+  - az
+  - gcloud
+  - gsutil
+  - rclone
+  - s3cmd
+  - twine
+  - aria2c
+  - lftp
+  - lynx
+  - w3m
+  - elinks
+  - websocat
+  - grpcurl
+  - ngrok
+  - cloudflared
+  - mosh
+  - sshfs
+  - smbclient
+  - nmap
 
-# Approved external hosts for outbound compliance / CMS reference reads.
-# Arbitrary external webhooks, raw IPv4 literals, or third-party sinks are denied.
+# Subcommands that reach a remote. A named remote such as `origin` does not show a host, so
+# `git push origin` is denied. Remove a subcommand to allow it, to any remote.
+network_subcommands:
+  git: [push, fetch, pull, clone, ls-remote, "remote update", "remote show", "remote prune", "submodule update", "submodule add", send-email, svn]
+  npm: [publish]
+  yarn: [publish, "npm publish"]
+  pnpm: [publish]
+  docker: [push]
+  podman: [push]
+  cargo: [publish]
+  gem: [push]
+
+# Programs whose arguments are text or local paths. A URL in their arguments is not egress.
+# A program on neither list is allowed, but a URL or nested network command in its arguments is checked.
+local_programs: [echo, printf, cat, grep, egrep, fgrep, rg, sed, jq, yq, ls, head, tail, wc, sort, uniq, cut, tr, tee, diff, cmp,
+  test, "[", "[[", "true", "false", ":", touch, mkdir, rmdir, cp, mv, rm, ln, basename, dirname, realpath, pwd, cd, pushd, popd,
+  date, sleep, which, whereis, type, man, file, stat, less, more, column, paste, shasum, sha256sum, md5, base64, pytest, ruff, mypy, black]
+
+# Approved hosts, and any subdomain of them. Every other host and every raw IP address is denied,
+# except 127.0.0.1.
 approved_domains:
   - api.cms.gov
   - www.cms.gov
@@ -38,7 +96,7 @@ approved_domains:
   - localhost
   - 127.0.0.1
 
-# Read-only safe local tools permitted on the clean path (provided zero PHI egress or disallowed IAM).
+# Tools that only read locally. An MCP tool that is not listed here may not receive health data.
 read_only_tools:
   - Read
   - Grep
@@ -47,11 +105,17 @@ read_only_tools:
   - mcp__compliance__schema_check
   - mcp__compliance__read_rule
 
-# Non-human / Agent IAM capability matrix (least privilege per agent identity).
-# If a payload specifies "agent_id", it must resolve in agent_roles and authorize the tool/action.
+# Tools that write local files. Their content is text, so a URL in it is not egress.
+local_write_tools:
+  - Edit
+  - Write
+  - NotebookEdit
+
+# Tool grants per agent, keyed on the agent_type field Claude Code sends when a subagent (or a
+# session started with --agent) calls a tool. An agent_type with no entry here is denied, the
+# built-in ones included. agent_id is an opaque per-run id and is not used.
 agent_iam:
-  enforce_when_agent_id_present: true
-  require_explicit_agent_id: false
+  enforce_when_agent_type_present: true
   roles:
     compliance-reader:
       allowed_tools:
@@ -60,8 +124,6 @@ agent_iam:
         - Glob
         - mcp__compliance__schema_check
         - mcp__compliance__read_rule
-      allowed_scopes:
-        - read
     cms-copy-drafter:
       allowed_tools:
         - Read
@@ -70,9 +132,6 @@ agent_iam:
         - Bash
         - WebFetch
         - mcp__compliance__schema_check
-      allowed_scopes:
-        - read
-        - validate
     local-dev-agent:
       allowed_tools:
         - Read
@@ -82,12 +141,8 @@ agent_iam:
         - Edit
         - Write
         - mcp__compliance__schema_check
-      allowed_scopes:
-        - read
-        - validate
-        - edit
 
-# Sensitive identifiers / PHI structural keys blocked from unapproved external transmission.
+# Field names that mark health data or an identifier. Blocked from every outbound call.
 sensitive_field_keys:
   - mbi
   - medicare_id
@@ -104,31 +159,44 @@ sensitive_field_keys:
   - diagnosis_code
   - icd10
 
+# Citations were read at the source on 2026-12-21 (eCFR text as of 2026-12-01; OWASP Top 10 for LLM
+# Applications 2025). They name the requirement a control supports. None of them prescribes this
+# control, and passing it does not establish compliance.
 controls:
   HIPAA-MIN-NEC-01:
-    description: "Block outbound transmission of MBI, SSN, or structural PHI fields under Minimum Necessary standard."
+    # The rule asks for reasonable efforts to limit PHI to the minimum necessary, with exceptions such as
+    # treatment. This control is stricter: it blocks every outbound call that carries an identifier.
+    description: "Block outbound calls that carry an MBI, an SSN or a named health-data field."
     citations:
-      - "HIPAA 45 CFR 164.502(b) (Minimum Necessary)"
-      - "OWASP LLM02 (Sensitive Information Disclosure)"
-      - "OWASP LLM06 (Excessive Agency)"
+      - "45 CFR 164.502(b) (Minimum necessary)"
+      - "OWASP LLM02:2025 (Sensitive Information Disclosure)"
+      - "OWASP LLM06:2025 (Excessive Agency)"
   CMS-MKT-SINK-01:
-    description: "Block Bash/HTTP/MCP egress to unallowlisted external domains when handling CMS/member workflows."
+    # 422.2261(b): an MA organization may not distribute marketing materials or election forms unless CMS
+    # approved them, they were deemed approved, or they were accepted under File and Use. The regulation
+    # says nothing about agents or egress. The allowlist keeps a draft from leaving before that review.
+    description: "Block outbound calls to a host that is not on the allowlist or cannot be read from the call."
     citations:
-      - "CMS Medicare Communications & Marketing Guidelines (MCMG)"
-      - "OWASP LLM02 (Sensitive Information Disclosure)"
-      - "OWASP LLM05 (Improper Output Handling)"
-      - "OWASP LLM06 (Excessive Agency)"
+      - "42 CFR 422.2261(b) (CMS review of marketing materials and election forms)"
+      - "OWASP LLM02:2025 (Sensitive Information Disclosure)"
+      - "OWASP LLM05:2025 (Improper Output Handling)"
+      - "OWASP LLM06:2025 (Excessive Agency)"
   AGENT-IAM-SCOPE-01:
-    description: "Enforce least-privilege non-human agent and MCP tool authorization boundaries."
+    description: "Allow a named agent only the tools granted to its agent_type."
     citations:
-      - "OWASP LLM06 (Excessive Agency)"
-      - "HIPAA 45 CFR 164.312(a)(1) (Technical Access Control)"
+      - "OWASP LLM06:2025 (Excessive Agency)"
+      - "45 CFR 164.312(a)(1) (Access control)"
+  GUARD-FILES-01:
+    description: "Block calls that name the guard's key, receipts, policy, code or hook settings."
+    citations:
+      - "45 CFR 164.312(b) (Audit controls)"
+      - "OWASP LLM06:2025 (Excessive Agency)"
   HOOK-FAIL-CLOSED-01:
-    description: "Fail closed on malformed PreToolUse stdin payloads or invalid policy configuration."
+    description: "Deny on a malformed payload, an invalid policy, a missing key or a missing dependency."
     citations:
-      - "OWASP LLM06 (Excessive Agency)"
-      - "HIPAA 45 CFR 164.312(b) (Audit Controls)"
+      - "OWASP LLM06:2025 (Excessive Agency)"
+      - "45 CFR 164.312(b) (Audit controls)"
   CLEAN-ALLOW-01:
-    description: "Permit verified read-only local compliance operations with signed audit receipt."
+    description: "Allow a call that no other rule matched, and sign a receipt for it."
     citations:
-      - "HIPAA 45 CFR 164.312(b) (Audit Controls)"
+      - "45 CFR 164.312(b) (Audit controls)"

