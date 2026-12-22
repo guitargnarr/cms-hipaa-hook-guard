@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+*.key
+*.pem
+keys/
+!examples/*.b64
+audit.jsonl
+.DS_Store

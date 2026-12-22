@@ -1,0 +1,25 @@
+[project]
+name = "cms-hipaa-hook-guard"
+version = "0.1.0"
+description = "Deterministic pre-execution policy harness for Claude Code hooks and MCP tool calls with Ed25519-signed HIPAA, CMS, and OWASP LLM compliance receipts."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "Matthew David Scott" }]
+dependencies = [
+  "cryptography>=42.0.0",
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"

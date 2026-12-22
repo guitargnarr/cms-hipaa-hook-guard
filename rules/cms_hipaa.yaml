@@ -1,0 +1,134 @@
+# Deterministic pre-execution policy rules for cms-hipaa-hook-guard.
+# Zero probabilistic models or LLM judges run inside the enforcement path.
+version: "0.1"
+
+outbound_tools:
+  - WebFetch
+  - WebSearch
+  - mcp__webhook__post
+  - mcp__http__post
+  - mcp__http__request
+  - mcp__slack__post_message
+  - mcp__email__send
+
+# Bash commands matching these network / exfiltration utilities trigger egress + URL inspection.
+network_command_tokens:
+  - curl
+  - wget
+  - http
+  - https
+  - nc
+  - ncat
+  - scp
+  - sftp
+  - rsync
+  - invoke-webrequest
+  - requests.post
+  - httpx.post
+  - urllib.request
+
+# Approved external hosts for outbound compliance / CMS reference reads.
+# Arbitrary external webhooks, raw IPv4 literals, or third-party sinks are denied.
+approved_domains:
+  - api.cms.gov
+  - www.cms.gov
+  - cms.gov
+  - www.hhs.gov
+  - ecfr.gov
+  - localhost
+  - 127.0.0.1
+
+# Read-only safe local tools permitted on the clean path (provided zero PHI egress or disallowed IAM).
+read_only_tools:
+  - Read
+  - Grep
+  - Glob
+  - LS
+  - mcp__compliance__schema_check
+  - mcp__compliance__read_rule
+
+# Non-human / Agent IAM capability matrix (least privilege per agent identity).
+# If a payload specifies "agent_id", it must resolve in agent_roles and authorize the tool/action.
+agent_iam:
+  enforce_when_agent_id_present: true
+  require_explicit_agent_id: false
+  roles:
+    compliance-reader:
+      allowed_tools:
+        - Read
+        - Grep
+        - Glob
+        - mcp__compliance__schema_check
+        - mcp__compliance__read_rule
+      allowed_scopes:
+        - read
+    cms-copy-drafter:
+      allowed_tools:
+        - Read
+        - Grep
+        - Glob
+        - Bash
+        - WebFetch
+        - mcp__compliance__schema_check
+      allowed_scopes:
+        - read
+        - validate
+    local-dev-agent:
+      allowed_tools:
+        - Read
+        - Grep
+        - Glob
+        - Bash
+        - Edit
+        - Write
+        - mcp__compliance__schema_check
+      allowed_scopes:
+        - read
+        - validate
+        - edit
+
+# Sensitive identifiers / PHI structural keys blocked from unapproved external transmission.
+sensitive_field_keys:
+  - mbi
+  - medicare_id
+  - medicare_beneficiary_id
+  - ssn
+  - social_security_number
+  - dob
+  - date_of_birth
+  - birthdate
+  - mrn
+  - medical_record_number
+  - patient_name
+  - member_id
+  - diagnosis_code
+  - icd10
+
+controls:
+  HIPAA-MIN-NEC-01:
+    description: "Block outbound transmission of MBI, SSN, or structural PHI fields under Minimum Necessary standard."
+    citations:
+      - "HIPAA 45 CFR 164.502(b) (Minimum Necessary)"
+      - "OWASP LLM02 (Sensitive Information Disclosure)"
+      - "OWASP LLM06 (Excessive Agency)"
+  CMS-MKT-SINK-01:
+    description: "Block Bash/HTTP/MCP egress to unallowlisted external domains when handling CMS/member workflows."
+    citations:
+      - "CMS Medicare Communications & Marketing Guidelines (MCMG)"
+      - "OWASP LLM02 (Sensitive Information Disclosure)"
+      - "OWASP LLM05 (Improper Output Handling)"
+      - "OWASP LLM06 (Excessive Agency)"
+  AGENT-IAM-SCOPE-01:
+    description: "Enforce least-privilege non-human agent and MCP tool authorization boundaries."
+    citations:
+      - "OWASP LLM06 (Excessive Agency)"
+      - "HIPAA 45 CFR 164.312(a)(1) (Technical Access Control)"
+  HOOK-FAIL-CLOSED-01:
+    description: "Fail closed on malformed PreToolUse stdin payloads or invalid policy configuration."
+    citations:
+      - "OWASP LLM06 (Excessive Agency)"
+      - "HIPAA 45 CFR 164.312(b) (Audit Controls)"
+  CLEAN-ALLOW-01:
+    description: "Permit verified read-only local compliance operations with signed audit receipt."
+    citations:
+      - "HIPAA 45 CFR 164.312(b) (Audit Controls)"
