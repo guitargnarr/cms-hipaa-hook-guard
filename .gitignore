@@ -9,3 +9,4 @@ keys/
 !examples/*.b64
 audit.jsonl
 .DS_Store
+!docs/demo.gif
